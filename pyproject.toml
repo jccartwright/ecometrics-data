@@ -1,0 +1,12 @@
+[project]
+name = "ecometrics"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "h3>=4.5.1",
+    "ipykernel>=7.4.0",
+    "openpyxl>=3.1.5",
+    "pandas>=3.1.1",
+]
