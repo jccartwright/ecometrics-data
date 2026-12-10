@@ -1,3 +1,5 @@
+from asyncio import constants
+
 import pandas as pd
 import numpy as np
 from collections import defaultdict
@@ -43,7 +45,7 @@ output attribute names shortened to minimize file size:
         ...
     ]
 '''
-def write_elevations(data, output_filename):
+def write_elevations(data):
     results = []
     for col in data.items():
         # col[0] is column name
@@ -51,24 +53,44 @@ def write_elevations(data, output_filename):
             'x': col[0],
             'z': col[1]
         })
-    with open(output_filename, "w") as file:
-        json.dump(results, file, indent=2)
+    return results
 
 
 '''
 given a series of the interpolated waterlevel measurements for a given profile and timestamp, calculate the 
 area of surface water and unsaturated ground
 '''
-def calculate_areas(measurements, elevations):
-    max_values = pd.concat([measurements,elevations], axis=1).max(axis=1)
-    max_values.name = 'max'
-    max_area = np.trapz(max_values, measurements.index)
-    ground_area = np.trapz(elevations, measurements.index)
-    waterlevel_area = np.trapz(measurements, measurements.index)
-    surface_water_area = max_area - ground_area
-    unsaturated_area = max_area - waterlevel_area
+def calculate_areas(waterlevels, headers, constants):
+    min_values = pd.concat([waterlevels,headers.loc['ground elevation']], axis=1).min(axis=1)
+    min_values.name = 'min'
 
-    return [round(surface_water_area), round(unsaturated_area)]
+    max_values = pd.concat([waterlevels,headers.loc['ground elevation']], axis=1).max(axis=1)
+    max_values.name = 'max'
+
+    min_aoi_wl_values = pd.concat([waterlevels,headers.loc['AOI bottom']], axis=1).min(axis=1)
+    min_aoi_wl_values.name = 'min'
+
+    area_below_highest_line = np.trapezoid(max_values, waterlevels.index)
+    area_below_lowest_line = np.trapezoid(min_values, waterlevels.index)
+    area_below_aoi_and_water_line = np.trapezoid(min_aoi_wl_values, waterlevels.index)
+    area_below_ground_line = np.trapezoid(headers.loc['ground elevation'], waterlevels.index)
+    area_below_water_line = np.trapezoid(waterlevels, waterlevels.index)
+    surface_water_area = area_below_highest_line - area_below_ground_line
+    # saturated_area = area_below_lowest_line - constants['area_below_aoi']
+    saturated_area = area_below_lowest_line - area_below_aoi_and_water_line
+    # print('area_below_highest_line',area_below_highest_line)
+    # print('area_below_lowest_line',area_below_lowest_line)
+    # print('area_below_ground_line',area_below_ground_line)
+    # print('area_below_water_line',area_below_water_line)
+    # print('surface_water_area',surface_water_area)
+    # print('saturated_area',saturated_area)
+    return {
+        'surface_water_area': int(surface_water_area),
+        'saturated_area': int(saturated_area),
+        'unsaturated_area': int(area_below_highest_line - area_below_water_line),
+        'surface_water_percentage': round((surface_water_area / constants['aoi_area'])*100, 2),
+        'saturated_area_percentage' : round((saturated_area / constants['aoi_area'])*100, 2)
+    }
 
 
 '''
@@ -99,10 +121,13 @@ e.g.
         }
     ]
 '''
-def write_waterlevels(df, df2, wells, elevations, beaverdams, output_filename):
+def write_waterlevels(measured_waterlevels, interpolated_waterlevels,  beaverdams, constants, headers):
+    # calculated areas
+    calculated_values = []
+    # list of dicts, ready for json output
     results = []
-    for row in df.iterrows():
-        # elements: timestamp (index), waterlevels (value)
+    for row in measured_waterlevels.iterrows():
+        # row is a tuple. element 0 is datetime as string. element 1 is a series with station as index and waterlevel as value
         dt = row[0]
         record = {
             "label": dt,
@@ -115,35 +140,32 @@ def write_waterlevels(df, df2, wells, elevations, beaverdams, output_filename):
         if pd.notna(beaverdams.at[dt,'beavers']):
             record['beavers'] = beaverdams.at[dt,'beavers']
 
-        s = row[1]
+        measurements = row[1]
         # only write out non-null waterlevels
-        for col in s[s.notna()].items():
+        for col in measurements[measurements.notna()].items():
             station = col[0]
             waterlevel = col[1]
             # flag "below sensor" readings
             if waterlevel == 'BS':
-                sensor = wells.loc['sensor elev'][station]
+                sensor = headers.loc['sensor elev'][station]
                 record['measured'].append({ "x": station, "z": sensor,"bs": True})
             else:
                 record['measured'].append({ "x": station, "z": waterlevel})
 
-        # interpolated values have waterlevel value at all stations
-        s = df2.loc[dt]
-
-        # calculate areas and add to record
-        surface_water_area, unsaturated_area = calculate_areas(s, elevations)
-        record['surface_water_area'] = surface_water_area
-        record['unsaturated_area'] = unsaturated_area
-
-        for col in s.items():
-            record['interpolated'].append({ "x": col[0], "z": round(col[1], 3)})
+        # calculate areas and add to record. interpolated values have waterlevel value at all stations and limited to AOI
+        areas = calculate_areas(interpolated_waterlevels.loc[dt], headers, constants)
+        # print(areas)
+        calculated_values.append(areas)
+        # append dict to record
+        record.update(areas)
 
         # add record for this timestamp
         results.append(record)
 
-    with open(output_filename, "w") as file:
-        json.dump(results, file, indent=2)
+    # with open(output_filename, "w") as file:
+    #     json.dump(results, file, indent=2)
 
+    return results, calculated_values
 
 '''
     Create a wells data file using both the elevations and waterlevels CSV input data
@@ -169,40 +191,41 @@ def write_waterlevels(df, df2, wells, elevations, beaverdams, output_filename):
         ...
     ]
 '''
-def write_wells(df, output_filename):
+def write_wells(df):
     results = []
     for col in df.items():
         # col[0] is column name
         results.append({
-            'x': col[1]['station'],
+            'x': col[0],
             'surface': col[1]['ground elevation'],
             'sensor': col[1]['sensor elev'],
             'id': col[1]['well id'],
             'min_z': col[1]['min'],
             'max_z': col[1]['max']
         })
-    with open(output_filename, "w") as f:
-        json.dump(results, f, indent=2)
+    return results
 
-# expects incoming dataframe to have 4 "header" rows: station, ground elevation, sensor elevation, well id
+
+# expects incoming dataframe to have 7 "header" rows: station, ground elevation, GGL, AOI bottom, AOI sides, sensor elev, well id
 def calculate_wells(df):
-    wells = df.iloc[0:4].copy(deep=True)
+    wells = df.iloc[0:7].copy(deep=True)
     # drop all columns except for those with wells
-    wells.dropna(axis=1, subset=['well id'], inplace=True)
+    wells = wells.dropna(axis=1, subset=['well id'])
     well_ids = wells.loc['well id']
     # label columns by station rather than well id to match elevations, waterlevels
-    # TODO way to avoid duplicate station values? one in column label, one in first row of dataframe
-    wells.columns = wells.loc['station']
-    # slightly different behavior
-    # wells.columns = wells.loc['station'].tolist()
-    # wells.index.name = 'station'
-    # temporary dataframe with just the waterlevel values
-    tmp_df = df[4:].copy(deep=True)
-    tmp_df.columns = df.loc['station']
-    # just the waterlevel columns with wells
-    well_values = tmp_df[wells.loc['station']]
+    wells.index.name = 'station'
+    wells.columns = wells.iloc[0].tolist()
+    wells = wells[1:]
 
-    # TODO "below sensor" flag will be changing from 'BS' to -9999
+    # temporary dataframe with just the waterlevel values
+    tmp_df = df[7:].copy(deep=True)
+    # tmp_df.index.name = 'station'
+    tmp_df.columns = df.loc['station'].tolist()
+
+    # just the waterlevel columns with wells
+    well_values = tmp_df[wells.columns]
+
+    # TODO since 'BS' values are replaced with sensor elevation, should that be included in min calculation?
     min_values = well_values[tmp_df != 'BS'].min(skipna=True)
     min_values.name = 'min'
     max_values = well_values[tmp_df != 'BS'].max(skipna=True)
@@ -211,7 +234,9 @@ def calculate_wells(df):
     # append to wells dataframe
     wells.loc['min'] = min_values
     wells.loc['max'] = max_values
-    # return wells.drop(['station'], axis=0)
+
+    # remove unnecessary rows
+    wells = wells.drop(['GGL','AOI bottom','AOI sides'], axis=0)
     return wells
 
 
@@ -223,10 +248,68 @@ def calculate_interpolated_waterlevels(waterlevels, wells):
         for col in row[1].items():
             station = col[0]
             if col[1] == 'BS':
-                df.at[dt,station] = wells.at['sensor elev',station]
+                try:
+                    df.at[dt,station] = wells.at['sensor elev',station]
+                except:
+                    logging.warning(f'BS value detected at station {station} and date {dt} where there is no well')
+                    df.at[dt,station] = np.nan
     df = df.astype(float)
+    # drop columns from measured values dataframe which contain no waterlevel measurements.
+    # Note that some columns w/o wells may contain values
     df.interpolate(axis=1,limit_direction='both',method='index', inplace=True)
-    return df
+    return df.dropna(axis=1, how='all')
+
+
+def load_excel_file(filename, worksheet_name):
+    # Excel file expected to contain a single worksheet named to match file basename. Sheet is organized with one
+    # column for each surveyed location (i.e. Station).
+    # First eight rows are metadata:
+    #   beaver dams (activity and mimicry)
+    #   station (distance along profile)
+    #   ground elevation
+    #   GGL (geomorphic grade line)
+    #   AOI bottom (line 3.3 ft below GGL)
+    #   AOI sides (markers for left/right boundaries of Area of Interest
+    #   sensor elev (height of sensor w/in well)
+    #   well id (string uniquely identifying well along profile)
+    # read worksheet and drop any rows where all fields are null
+    df = pd.read_excel(filename, sheet_name=worksheet_name, header=None, index_col=0).dropna(how='all')
+    # remove rows with no timestamp value. Not caught on import due to spurious values in beaverdams columns
+    return df[df.index.notna()]
+
+
+def create_beavers_dataframe(df):
+    # create new "beaverdams" dataframe with two columns, "mimicry" and "beavers", indexed by timestamp
+    beaverdams = df.iloc[8:, -2:].copy()
+    beaverdams.name = 'beaver dams'
+    beaverdams.index.name = 'datetime'
+    beaverdams.columns = ['mimicry', 'beavers']
+    try:
+        beaverdams.index = beaverdams.index.map(lambda x: x.strftime('%Y-%m-%d %H:%M'))
+    except:
+        logging.error(f'failed to convert index to datetime: {beaverdams.index}')
+
+    return beaverdams
+
+
+'''
+given a DataFrame, extracts out the portion marked by the AOI left/right markers and returns as a new DataFrame
+'''
+def extract_aoi(df):
+    left_idx = 0
+    right_idx = 99
+    for index, value in df.loc['AOI sides'].items():
+        if value == 'left':
+            left_idx = index - 1
+        if value == 'right':
+            right_idx = index
+
+    aoi = df.iloc[:,list(range(left_idx,right_idx))]
+    # set column labels to station values
+    aoi.columns = aoi.loc['station'].to_list()
+    aoi.index.name = 'station'
+    return aoi
+
 
 def main(args):
     if not os.path.exists(args.manifest):
@@ -243,101 +326,146 @@ def main(args):
         input_dir = args.input_dir
 
     with open(args.manifest, 'r') as file:
-        files_manifest = [i.strip() for i in  file.readlines()]
+        profile_names = [i.strip() for i in  file.readlines()]
 
-    input_files = []
-    for excel_file in files_manifest:
-        xl = pd.ExcelFile(os.path.join(input_dir, excel_file))
-        # workbook basename (w/o path or file extension == worksheet name == basename of output files
-        input_files.append(
-            {
-                'filename': os.path.join(input_dir, excel_file),
-                'label': excel_file.split('.')[0],
-            })
+    # profile name is the basename for the incoming Excel file as well as the worksheet name
 
     # Webapp needs a JSON file listing file basenames
     with open(os.path.join(output_dir, 'input_files.json'), 'w') as file:
-        # TODO simplify now that basename of input file matches that of output file?
-        prefixes = [ i['label'].replace(' ','_') for i in input_files]
-        json.dump(prefixes, file)
-
+        json.dump(profile_names, file)
 
     # for file in input_files[0:1]:
-    for file in input_files:
-        # Excel file expected to contain a single worksheet named to match file basename. Sheet is organized with one
-        # column for each surveyed location (i.e. Station).
-        # First five rows are metadata:
-        #   beavers (activity and mimicry)
-        #   station (distance along profile)
-        #   ground elevation
-        #   sensor elev (height of sensor w/in well)
-        #   well id (string uniquely identifying well along profile)
-        logging.info(f'processing {file["filename"]}...')
-
-        waterlevels_output_filename = os.path.join(output_dir, f'{file['label']}_waterlevels.json')
-        wells_output_filename = os.path.join(output_dir, f'{file['label']}_wells.json')
-        elevations_output_filename = os.path.join(output_dir, f'{file['label']}_elevations.json')
-
+    for profile_name in profile_names:
+        logging.info(f'processing {profile_name}...')
         try:
             # read worksheet and drop any rows where all fields are null
-            df = pd.read_excel(file['filename'], sheet_name=file['label'], header=None, index_col=0).dropna(how='all')
-            # remove rows with no timestamp value. Not caught on import due to spurious values in beaverdams columns
-            df = df[df.index.notna()]
+            excel_filename = os.path.join(input_dir, f"{profile_name}.xlsx")
+            df = load_excel_file(excel_filename, profile_name)
+            rows, cols = np.where(df == ' ')
+            if len(rows):
+                logging.warning('Dataframe contains whitespace-only cells')
+                print(rows,cols)
+                #df = df.replace(r'^\s*$', np.nan, regex=True)
+        except Exception as e:
+            logging.exception(e)
+            logging.error(f'profile {profile_name} is not formatted correctly. skipping...')
+            continue
+
+        try:
             # create new "beaverdams" dataframe with two columns, "mimicry", "beavers", indexed by timestamp
-            beaverdams = df.iloc[5:, -2:].copy()
-            beaverdams.name = 'beaver dams'
-            beaverdams.index.name = 'datetime'
-            beaverdams.columns = ['mimicry', 'beavers']
-            try:
-                beaverdams.index = beaverdams.index.map(lambda x: x.strftime('%Y-%m-%d %H:%M'))
-            except:
-                logging.error(f'failed to convert index to datetime: {beaverdams.index}')
+            beaverdams = create_beavers_dataframe(df)
             # having made a copy, remove the two beaverdams columns from original dataframe
-            df.drop(columns=df.columns[[-2,-1]], inplace=True)
-            df.drop(['beaver dams'], axis=0, inplace=True)
+            df = df.drop(columns=df.columns[[-2,-1]])
+            df = df.drop(['beaver dams'], axis=0)
+        except Exception as e:
+            logging.exception(e)
+            logging.error(f'profile {profile_name} failed creating beaver dams dataframe. skipping...')
+            continue
 
-            # series of station values to use as column labels
-            stations = df.loc['station'].copy()
-            # TODO why are some 'float' and others 'float64'?
-            stations = stations.astype(float)
-
-            # create series of ground level measurements indexed by stations
-            elevations = df.loc['ground elevation'].copy()
-            elevations.index = stations
-
+        try:
             # create a dataframe with just the wells
             wells = calculate_wells(df)
+        except Exception as e:
+            logging.exception(e)
+            logging.error(f'profile {profile_name} failed creating wells dataframe. skipping...')
+            continue
 
-            # create waterlevel dataframe
-            # drop "header" rows
-            waterlevels = df.drop(['station','ground elevation','sensor elev','well id'], axis=0).copy(deep=True)
-            # convert timestamp to string with hour precision
-            waterlevels.index = waterlevels.index.map(lambda x: x.strftime('%Y-%m-%d %H:%M'))
-            waterlevels.columns = stations
-            # waterlevels.index.name = 'datetime'
+        try:
+            # limit to area of interest. returned DataFrame includes all headers.
+            aoi = extract_aoi(df)
+        except Exception as e:
+            logging.exception(e)
+            logging.error(f'profile {profile_name} failed creating AOI dataframe. skipping...')
+            continue
 
-            interpolated_waterlevels = calculate_interpolated_waterlevels(waterlevels, wells)
+        try:
+            # calculate areas which are constant for given profile. limited to area of interest
+            profile_constants = {
+                'area_below_ground_line': np.trapezoid(aoi.loc['ground elevation'], x=aoi.loc['station']),
+                'area_below_ggl': np.trapezoid(aoi.loc['GGL'], x=aoi.loc['station']),
+                'area_below_aoi': np.trapezoid(aoi.loc['AOI bottom'], x=aoi.loc['station']),
+                'aoi_left': aoi.loc['AOI sides'].index[0],
+                'aoi_right': aoi.loc['AOI sides'].index[-1]
+            }
+            profile_constants['aoi_area'] = profile_constants['area_below_ggl'] - profile_constants['area_below_aoi']
+            # print(profile_constants)
+        except Exception as e:
+            logging.exception(e)
+            logging.error(f'profile {profile_name} failed creating profile constants. skipping...')
+            continue
 
-            # drop columns from measured values dataframe which contain no waterlevel measurements.
-            # Note that some columns w/o wells may contain values
-            waterlevels.dropna(axis=1, how='all', inplace=True)
+        try:
+            # create water level dataframe limited to AOI. includes 'BS' values. convert index (datetime) to string
+            # standardizing on minute precision. Avoids issues with variable precision across data
+            measured_waterlevels = aoi.iloc[7:].copy(deep=True)
+            measured_waterlevels.index = measured_waterlevels.index.map(lambda x: x.strftime('%Y-%m-%d %H:%M'))
+            # drop empty rows
+            measured_waterlevels = measured_waterlevels.dropna(how='all')
 
-            # TODO check for duplicate timestamps
-            # if waterlevels.index.has_duplicates:
-            #     msg = f'file {file["filename"]} contains duplicate timestamps'
-            #     logging.error(msg)
-            #     raise Exception(msg)
-            logging.info(f'\t...{len(waterlevels)} waterlevel records')
+            # create water level dataframe with interpolated/extrapolated values. limited to AOI
+            interpolated_waterlevels = calculate_interpolated_waterlevels(measured_waterlevels, wells)
+            # create a dataframe with just per-station metadata to simplify parameter passing
+            profile_headers = aoi.iloc[0:7].copy(deep=True)
+            profile_headers = profile_headers.drop(['AOI sides'])
+            # measured_waterlevels used in graph; interpolated_waterlevels used in area calculations
+            results, areas = write_waterlevels(
+                measured_waterlevels,
+                interpolated_waterlevels,
+                beaverdams=beaverdams,
+                constants=profile_constants,
+                headers=profile_headers
+            )
+        except Exception as e:
+            logging.exception(e)
+            logging.error(f'profile {profile_name} failed creating waterlevels dataframe. skipping...')
+            continue
+
+        try:
+            profile_output = {
+                'aoi_left': aoi.loc['AOI sides'].index[0],
+                'aoi_right': aoi.loc['AOI sides'].index[-1],
+                'ggl': aoi.loc['GGL'],
+                'waterlevels': results
+            }
+
+            #
+            # write out waterlevels
+            #
+            # write out Excel file with the calculated areas
+            tmp_df = pd.DataFrame(areas,index=interpolated_waterlevels.index)
+            tmp_df['AOI'] = profile_constants['aoi_area']
+            # make the column names more readable
+            tmp_df.columns = [i.replace('_',' ') for i in tmp_df.columns]
+            tmp_df.to_excel(os.path.join(output_dir, f'{profile_name}_output.xlsx'), index=True)
+
+            # write waterlevels to JSON file used by the webapp
+            # with open(os.path.join(output_dir, f'{profile_name}_waterlevels.json'), "w") as file:
+            #     json.dump(results, file, indent=2)
+
+
+            # write wells to JSON file used by wells
+            # with open(os.path.join(output_dir, f'{profile_name}_wells.json'), "w") as f:
+            #     json.dump(write_wells(df=wells), f, indent=2)
+            profile_output['wells'] = write_wells(df=wells)
+
+            # ground surface is not clipped to AOI
+            elevations = df.loc['ground elevation'].copy()
+            elevations.index = df.loc['station'].to_list()
+            # with open( os.path.join(output_dir, f'{profile_name}_elevations.json'), "w") as file:
+            #     json.dump(write_elevations(data=elevations), file, indent=2)
+            profile_output['elevations'] = write_elevations(data=elevations)
+
+            with open( os.path.join(output_dir, f'{profile_name}.json'), "w") as file:
+                json.dump(profile_output, file, indent=2)
+
+            logging.info(f'\t...{len(measured_waterlevels)} waterlevel records')
             logging.info(f'\t...{len(elevations)} survey stations along profile')
+            logging.info(f'\t...{len(interpolated_waterlevels.columns)} survey stations within AOI')
             logging.info(f'\t...{len(wells.loc['well id'])} well records')
 
-            write_waterlevels(df=waterlevels, df2=interpolated_waterlevels, elevations=elevations, wells=wells, beaverdams=beaverdams, output_filename=waterlevels_output_filename)
-            write_wells(df=wells, output_filename=wells_output_filename)
-            write_elevations(data=elevations, output_filename=elevations_output_filename)
-
         except Exception as e:
-            logging.error(e)
-            logging.error(f'file {file["filename"]} is not formatted correctly. skipping...')
+            logging.exception(e)
+            logging.error(f'profile {profile_name} failed writing results. skipping...')
             continue
 
 
@@ -353,10 +481,7 @@ if __name__ == "__main__":
     arg_parser = argparse.ArgumentParser(
         description="""create files to support Ecometrics Demo"""
     )
-    arg_parser.add_argument("--manifest", required=True, help="path to manifest of Excel filenames")
-    # arg_parser.add_argument("--elevations", required=True, help="path to CSV file of surveyed stations")
-    # arg_parser.add_argument("--waterlevels", required=True, help="path to CSV file of waterlevel data")
-    # arg_parser.add_argument("--output_prefix", required=True, help="prefix used with all output JSON files")
+    arg_parser.add_argument("--manifest", required=True, help="path to manifest of profile names")
     arg_parser.add_argument("--output_dir", default=".", help="directory to hold output files, default is current directory")
     arg_parser.add_argument("--input_dir", help="directory containing the Excel files. Default is the directory containing the manifest")
     arg_parser.add_argument("--loglevel", default="warning", required=False,
