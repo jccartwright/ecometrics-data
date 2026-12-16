@@ -67,7 +67,8 @@ def calculate_areas(waterlevels, headers, constants):
     max_values = pd.concat([waterlevels,headers.loc['ground elevation']], axis=1).max(axis=1)
     max_values.name = 'max'
 
-    min_aoi_wl_values = pd.concat([waterlevels,headers.loc['AOI bottom']], axis=1).min(axis=1)
+    min_aoi_wl_values = pd.concat([waterlevels,headers.loc['AOI bottom'],headers.loc['ground elevation']], axis=1).min(axis=1)
+    # min_aoi_wl_values = pd.concat([waterlevels,headers.loc['AOI bottom']], axis=1).min(axis=1)
     min_aoi_wl_values.name = 'min'
 
     area_below_highest_line = np.trapezoid(max_values, waterlevels.index)
@@ -78,12 +79,12 @@ def calculate_areas(waterlevels, headers, constants):
     surface_water_area = area_below_highest_line - area_below_ground_line
     # saturated_area = area_below_lowest_line - constants['area_below_aoi']
     saturated_area = area_below_lowest_line - area_below_aoi_and_water_line
-    # print('area_below_highest_line',area_below_highest_line)
-    # print('area_below_lowest_line',area_below_lowest_line)
-    # print('area_below_ground_line',area_below_ground_line)
-    # print('area_below_water_line',area_below_water_line)
-    # print('surface_water_area',surface_water_area)
-    # print('saturated_area',saturated_area)
+    logging.info(f'area_below_highest_line {area_below_highest_line}')
+    logging.info(f'area_below_lowest_line {area_below_lowest_line}')
+    logging.info(f'area_below_ground_line {area_below_ground_line}')
+    logging.info(f'area_below_water_line {area_below_water_line}')
+    logging.info(f'surface_water_area {surface_water_area}')
+    logging.info(f'saturated_area {saturated_area}')
     return {
         'surface_water_area': int(surface_water_area),
         'saturated_area': int(saturated_area),
@@ -424,7 +425,8 @@ def main(args):
             profile_output = {
                 'aoi_left': aoi.loc['AOI sides'].index[0],
                 'aoi_right': aoi.loc['AOI sides'].index[-1],
-                'ggl': aoi.loc['GGL'],
+                'ggl': aoi.loc['GGL'].iat[0],
+                'aoi_bottom': aoi.loc['AOI bottom'].iat[0],
                 'waterlevels': results
             }
 
